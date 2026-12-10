@@ -2867,6 +2867,13 @@ struct ieee80211_txq {
  *	HW flag so drivers can opt in according to their own control, e.g. in
  *	testing.
  *
+ * @IEEE80211_HW_SUPPORTS_TX_SKB_NO_LINEAR: The driver can transmit 802.3
+ *	frames (%IEEE80211_TX_CTL_HW_80211_ENCAP) that have no linear part and
+ *	sit entirely in page fragments, as AF_XDP builds them on its generic
+ *	(skb) transmit path. mac80211 then sets %IFF_TX_SKB_NO_LINEAR on
+ *	interfaces that use the 802.3 transmit path, so AF_XDP sends the frame
+ *	from its umem without copying it. Needs %NETIF_F_SG in netdev_features.
+ *
  * @NUM_IEEE80211_HW_FLAGS: number of hardware flags, used for sizing arrays
  */
 enum ieee80211_hw_flags {
@@ -2927,6 +2934,7 @@ enum ieee80211_hw_flags {
 	IEEE80211_HW_DISALLOW_PUNCTURING,
 	IEEE80211_HW_HANDLES_QUIET_CSA,
 	IEEE80211_HW_STRICT,
+	IEEE80211_HW_SUPPORTS_TX_SKB_NO_LINEAR,
 
 	/* keep last, obviously */
 	NUM_IEEE80211_HW_FLAGS

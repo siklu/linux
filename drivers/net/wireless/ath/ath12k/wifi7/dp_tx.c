@@ -969,6 +969,57 @@ ath12k_wifi7_dp_tx_status_parse(struct ath12k_dp *dp,
 	}
 }
 
+static struct ath12k_tx_desc_info *
+ath12k_wifi7_dp_tx_compl_desc(struct hal_wbm_completion_ring_tx *tx_status)
+{
+	if (!le32_get_bits(tx_status->info0, HAL_WBM_COMPL_TX_INFO0_CC_DONE))
+		return NULL;
+
+	return (void *)(unsigned long)((u64)le32_to_cpu(tx_status->buf_va_hi) << 32 |
+				       le32_to_cpu(tx_status->buf_va_lo));
+}
+
+/* Completing a frame first touches its Tx descriptor, then the skb and its
+ * shared info, all written by the CPU that sent it. Start those loads
+ * entries ahead: the Tx descriptor three entries ahead, the skb two ahead,
+ * its shared info one ahead. Every entry between the tail and the head is
+ * still owned here, so its Tx descriptor is not reused before it is
+ * completed.
+ */
+static void ath12k_wifi7_dp_tx_compl_work_ahead(struct ath12k_base *ab,
+						struct dp_tx_ring *tx_ring)
+{
+	u32 size = DP_TX_COMP_RING_SIZE(ab);
+	u32 tail = tx_ring->tx_status_tail;
+	u32 left = (tx_ring->tx_status_head + size - tail - 1) % size;
+	struct ath12k_tx_desc_info *tx_desc;
+	struct sk_buff *skb;
+
+	if (left >= 3) {
+		tx_desc = ath12k_wifi7_dp_tx_compl_desc(&tx_ring->tx_status[(tail + 3) % size]);
+		if (tx_desc)
+			prefetch(tx_desc);
+	}
+
+	if (left >= 2) {
+		tx_desc = ath12k_wifi7_dp_tx_compl_desc(&tx_ring->tx_status[(tail + 2) % size]);
+		skb = tx_desc ? READ_ONCE(tx_desc->skb) : NULL;
+		if (skb) {
+			prefetchw(skb);
+			prefetchw((u8 *)skb + L1_CACHE_BYTES);
+			prefetch((u8 *)skb + 2 * L1_CACHE_BYTES);
+			prefetchw((u8 *)skb + 3 * L1_CACHE_BYTES);
+		}
+	}
+
+	if (left >= 1) {
+		tx_desc = ath12k_wifi7_dp_tx_compl_desc(&tx_ring->tx_status[(tail + 1) % size]);
+		skb = tx_desc ? READ_ONCE(tx_desc->skb) : NULL;
+		if (skb)
+			prefetchw(skb_shinfo(skb));
+	}
+}
+
 void ath12k_wifi7_dp_tx_completion_handler(struct ath12k_dp *dp, int ring_id)
 {
 	struct ath12k_base *ab = dp->ab;
@@ -981,7 +1032,6 @@ void ath12k_wifi7_dp_tx_completion_handler(struct ath12k_dp *dp, int ring_id)
 	struct dp_tx_ring *tx_ring = &dp->tx_ring[ring_id];
 	struct hal_wbm_release_ring *desc;
 	u8 pdev_idx;
-	u64 desc_va;
 	enum hal_wbm_rel_src_module buf_rel_source;
 	enum hal_wbm_tqm_rel_reason rel_status;
 
@@ -1026,13 +1076,12 @@ void ath12k_wifi7_dp_tx_completion_handler(struct ath12k_dp *dp, int ring_id)
 		tx_ring->tx_status_tail =
 			ATH12K_TX_COMPL_NEXT(ab, tx_ring->tx_status_tail);
 		tx_status = &tx_ring->tx_status[tx_ring->tx_status_tail];
+		ath12k_wifi7_dp_tx_compl_work_ahead(ab, tx_ring);
 		ath12k_wifi7_dp_tx_status_parse(dp, tx_status, &ts);
 
 		if (le32_get_bits(tx_status->info0, HAL_WBM_COMPL_TX_INFO0_CC_DONE)) {
 			/* HW done cookie conversion */
-			desc_va = ((u64)le32_to_cpu(tx_status->buf_va_hi) << 32 |
-				   le32_to_cpu(tx_status->buf_va_lo));
-			tx_desc = (struct ath12k_tx_desc_info *)((unsigned long)desc_va);
+			tx_desc = ath12k_wifi7_dp_tx_compl_desc(tx_status);
 		} else {
 			/* SW does cookie conversion to VA */
 			desc_id = le32_get_bits(tx_status->buf_va_hi,

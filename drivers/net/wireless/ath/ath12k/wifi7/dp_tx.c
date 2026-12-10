@@ -102,6 +102,34 @@ static int ath12k_wifi7_dp_prepare_htt_metadata(struct sk_buff *skb)
 
 #define ATH12K_AST_HASH_MASK	0xF
 
+/* With IFF_TX_SKB_NO_LINEAR, AF_XDP generic transmit hands over 802.3 frames
+ * that have no linear part and sit in pages of its umem. The TCL descriptor
+ * takes one buffer, so such a frame is sent in place when its fragments are
+ * physically contiguous. That covers a VPP buffer crossing a 4 KiB boundary
+ * inside a hugepage. Returns the start of the frame, or NULL if it has to be
+ * linearized.
+ */
+static void *ath12k_wifi7_dp_tx_frags_contig(struct sk_buff *skb)
+{
+	struct skb_shared_info *shinfo = skb_shinfo(skb);
+	phys_addr_t start, next = 0;
+	skb_frag_t *frag;
+	int i;
+
+	if (skb_headlen(skb) || !shinfo->nr_frags || skb_has_frag_list(skb))
+		return NULL;
+
+	for (i = 0; i < shinfo->nr_frags; i++) {
+		frag = &shinfo->frags[i];
+		start = page_to_phys(skb_frag_page(frag)) + skb_frag_off(frag);
+		if (i && start != next)
+			return NULL;
+		next = start + skb_frag_size(frag);
+	}
+
+	return skb_frag_address(&shinfo->frags[0]);
+}
+
 /* TODO: Remove the export once this file is built with wifi7 ko */
 int ath12k_wifi7_dp_tx(struct ath12k_pdev_dp *dp_pdev, struct ath12k_link_vif *arvif,
 		       struct ath12k_link_sta *arsta, struct sk_buff *skb,
@@ -118,7 +146,7 @@ int ath12k_wifi7_dp_tx(struct ath12k_pdev_dp *dp_pdev, struct ath12k_link_vif *a
 	struct hal_tx_msdu_ext_desc *msg;
 	struct sk_buff *skb_ext_desc = NULL;
 	struct hal_srng *tcl_ring;
-	struct ieee80211_hdr *hdr = (void *)skb->data;
+	struct ieee80211_hdr *hdr;
 	struct ath12k_vif *ahvif = arvif->ahvif;
 	struct ath12k_dp_vif *dp_vif = &ahvif->dp_vif;
 	struct ath12k_dp_link_vif *dp_link_vif;
@@ -135,16 +163,30 @@ int ath12k_wifi7_dp_tx(struct ath12k_pdev_dp *dp_pdev, struct ath12k_link_vif *a
 	bool is_diff_encap = false;
 	bool is_null_frame = false;
 	bool eapol_encap_done = false;
+	void *frags = NULL;
 
 	if (test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags))
 		return -ESHUTDOWN;
+
+	/* Send an AF_XDP frame from its umem pages when they are contiguous;
+	 * every other path below needs the frame in skb->data.
+	 */
+	if (unlikely(skb_is_nonlinear(skb))) {
+		if ((skb_cb->flags & ATH12K_SKB_HW_80211_ENCAP) && !iova_mask &&
+		    !test_bit(ATH12K_FLAG_RAW_MODE, &ab->dev_flags))
+			frags = ath12k_wifi7_dp_tx_frags_contig(skb);
+		if (!frags && skb_linearize(skb))
+			return -ENOMEM;
+	}
+
+	hdr = frags ?: (void *)skb->data;
 
 	if (!(info->flags & IEEE80211_TX_CTL_HW_80211_ENCAP) &&
 	    !ieee80211_is_data(hdr->frame_control))
 		return -EOPNOTSUPP;
 
 	if (skb_cb->flags & ATH12K_SKB_HW_80211_ENCAP)
-		eth = (struct ethhdr *)skb->data;
+		eth = (struct ethhdr *)hdr;
 
 	pool_id = skb_get_queue_mapping(skb) & (ATH12K_HW_MAX_QUEUES - 1);
 
@@ -329,7 +371,8 @@ tcl_ring_sel:
 		hdr = (void *)skb->data;
 	}
 map:
-	ti.paddr = dma_map_single(dp->dev, skb->data, skb->len, DMA_TO_DEVICE);
+	ti.paddr = dma_map_single(dp->dev, frags ?: skb->data, skb->len,
+				  DMA_TO_DEVICE);
 	if (dma_mapping_error(dp->dev, ti.paddr)) {
 		atomic_inc(&dp->device_stats.tx_err.misc_fail);
 		ath12k_warn(ab, "failed to DMA map data Tx buffer\n");
@@ -452,7 +495,7 @@ skip_htt_meta:
 	spin_unlock_bh(&tcl_ring->lock);
 
 	ath12k_dbg_dump(ab, ATH12K_DBG_DP_TX, NULL, "dp tx msdu: ",
-			skb->data, skb->len);
+			frags ?: skb->data, skb->len);
 
 	atomic_inc(&dp_pdev->num_tx_pending);
 

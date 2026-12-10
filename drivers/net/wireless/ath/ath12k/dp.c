@@ -521,6 +521,10 @@ static int ath12k_dp_srng_common_setup(struct ath12k_base *ab)
 			goto err;
 		}
 
+		/* Read once per entry on the hot path; see
+		 * ath12k_wifi7_dp_tx_completion_handler().
+		 */
+		dp->tx_ring[i].tcl_comp_ring.cached = true;
 		ret = ath12k_dp_srng_setup(ab, &dp->tx_ring[i].tcl_comp_ring,
 					   HAL_WBM2SW_RELEASE, tx_comp_ring_num, 0,
 					   DP_TX_COMP_RING_SIZE(ab));

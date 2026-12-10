@@ -988,12 +988,18 @@ void ath12k_wifi7_dp_tx_completion_handler(struct ath12k_dp *dp, int ring_id)
 	spin_lock_bh(&status_ring->lock);
 
 	ath12k_hal_srng_access_begin(ab, status_ring);
+	ath12k_dp_srng_dst_inval(ab, &tx_ring->tcl_comp_ring, status_ring);
 
 	while (ATH12K_TX_COMPL_NEXT(ab, tx_ring->tx_status_head) !=
 	       tx_ring->tx_status_tail) {
 		desc = ath12k_hal_srng_dst_get_next_entry(ab, status_ring);
 		if (!desc)
 			break;
+
+		/* the next line of two entries; a line beyond the head
+		 * pointer is invalidated before it is read
+		 */
+		prefetch((u8 *)desc + 2 * sizeof(*desc));
 
 		memcpy(&tx_ring->tx_status[tx_ring->tx_status_head],
 		       desc, sizeof(*desc));

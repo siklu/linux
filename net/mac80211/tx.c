@@ -3889,13 +3889,15 @@ begin:
 		/*
 		 * Drop unicast frames to unauthorised stations unless they are
 		 * injected frames or EAPOL frames from the local station.
+		 * Test the station first: the frame itself may not be in the
+		 * cache, or not in skb->data at all (AF_XDP 802.3 frames).
 		 */
 		if (unlikely(!(info->flags & IEEE80211_TX_CTL_INJECTED) &&
+			     !test_sta_flag(tx.sta, WLAN_STA_AUTHORIZED) &&
 			     ieee80211_is_data(hdr->frame_control) &&
 			     !ieee80211_vif_is_mesh(&tx.sdata->vif) &&
 			     tx.sdata->vif.type != NL80211_IFTYPE_OCB &&
 			     !is_multicast_ether_addr(hdr->addr1) &&
-			     !test_sta_flag(tx.sta, WLAN_STA_AUTHORIZED) &&
 			     (!(info->control.flags &
 				IEEE80211_TX_CTRL_PORT_CTRL_PROTO) ||
 			      !ieee80211_is_our_addr(tx.sdata, hdr->addr2,

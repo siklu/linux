@@ -4610,6 +4610,69 @@ static bool __ieee80211_tx_8023(struct ieee80211_sub_if_data *sdata,
 	return true;
 }
 
+/*
+ * A driver that uses ieee80211_handle_wake_tx_queue() takes every frame out
+ * of its TXQ as soon as it is queued. Without AQL or airtime fairness the
+ * TXQ is then only a detour: flow hashing, codel and scheduling for one
+ * frame. Hand an 802.3 frame straight to the driver when its TXQ is empty
+ * and running; ieee80211_handle_wake_tx_queue() holds the same lock while it
+ * dequeues and transmits, so frames are not reordered.
+ */
+static bool ieee80211_tx_8023_direct(struct ieee80211_local *local,
+				     struct ieee80211_sub_if_data *sdata,
+				     struct sta_info *sta, struct sk_buff *skb)
+{
+	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
+	struct ieee80211_tx_control control = {};
+	struct fq *fq = &local->fq;
+	struct txq_info *txqi;
+	unsigned long flags;
+	bool send;
+
+	if (local->ops->wake_tx_queue != ieee80211_handle_wake_tx_queue ||
+	    !ieee80211_hw_check(&local->hw, HAS_RATE_CONTROL) ||
+	    wiphy_ext_feature_isset(local->hw.wiphy, NL80211_EXT_FEATURE_AQL) ||
+	    wiphy_ext_feature_isset(local->hw.wiphy,
+				    NL80211_EXT_FEATURE_AIRTIME_FAIRNESS))
+		return false;
+
+	if (!sta || skb->next)
+		return false;
+
+	if (sdata->vif.type == NL80211_IFTYPE_AP_VLAN)
+		sdata = container_of(sdata->bss,
+				     struct ieee80211_sub_if_data, u.ap);
+
+	txqi = ieee80211_get_txq(local, &sdata->vif, sta, skb);
+	if (!txqi)
+		return false;
+
+	spin_lock(&local->handle_wake_tx_queue_lock);
+
+	spin_lock(&fq->lock);
+	send = !txqi->tin.backlog_packets && skb_queue_empty(&txqi->frags) &&
+	       !test_bit(IEEE80211_TXQ_STOP, &txqi->flags);
+	spin_unlock(&fq->lock);
+
+	if (send) {
+		spin_lock_irqsave(&local->queue_stop_reason_lock, flags);
+		send = !local->queue_stop_reasons[info->hw_queue];
+		spin_unlock_irqrestore(&local->queue_stop_reason_lock, flags);
+	}
+
+	if (send) {
+		if (test_bit(IEEE80211_TXQ_AMPDU, &txqi->flags))
+			info->flags |= IEEE80211_TX_CTL_AMPDU |
+				       IEEE80211_TX_CTL_DONTFRAG;
+		control.sta = txqi->txq.sta;
+		drv_tx(local, &control, skb);
+	}
+
+	spin_unlock(&local->handle_wake_tx_queue_lock);
+
+	return send;
+}
+
 static bool ieee80211_tx_8023(struct ieee80211_sub_if_data *sdata,
 			      struct sk_buff *skb, struct sta_info *sta,
 			      bool txpending)
@@ -4617,6 +4680,9 @@ static bool ieee80211_tx_8023(struct ieee80211_sub_if_data *sdata,
 	struct ieee80211_local *local = sdata->local;
 	struct sk_buff *next;
 	bool ret = true;
+
+	if (!txpending && ieee80211_tx_8023_direct(local, sdata, sta, skb))
+		return true;
 
 	if (ieee80211_queue_skb(local, sdata, sta, skb))
 		return true;

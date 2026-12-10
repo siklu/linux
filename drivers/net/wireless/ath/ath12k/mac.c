@@ -14866,9 +14866,13 @@ static int ath12k_mac_hw_register(struct ath12k_hw *ah)
 	ath12k_reg_init(hw);
 
 	if (!is_raw_mode) {
-		hw->netdev_features = NETIF_F_HW_CSUM;
+		/* SG lets AF_XDP hand over 802.3 frames in umem pages, see
+		 * ath12k_wifi7_dp_tx_frags_contig()
+		 */
+		hw->netdev_features = NETIF_F_HW_CSUM | NETIF_F_SG;
 		ieee80211_hw_set(hw, SW_CRYPTO_CONTROL);
 		ieee80211_hw_set(hw, SUPPORT_FAST_XMIT);
+		ieee80211_hw_set(hw, SUPPORTS_TX_SKB_NO_LINEAR);
 	}
 
 	if (test_bit(WMI_TLV_SERVICE_NLO, ar->wmi->wmi_ab->svc_map)) {

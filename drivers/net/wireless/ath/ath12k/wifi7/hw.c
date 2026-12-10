@@ -779,7 +779,8 @@ static void ath12k_wifi7_mac_op_tx(struct ieee80211_hw *hw,
 	unsigned long links_map;
 	bool is_mcast = false;
 	bool is_dvlan = false;
-	struct ethhdr *eth;
+	u8 _da[ETH_ALEN];
+	const u8 *da;
 	bool is_prb_rsp;
 	u16 mcbc_gsn;
 	u8 link_id;
@@ -789,6 +790,18 @@ static void ath12k_wifi7_mac_op_tx(struct ieee80211_hw *hw,
 	if (ahvif->vdev_type == WMI_VDEV_TYPE_MONITOR) {
 		ieee80211_free_txskb(hw, skb);
 		return;
+	}
+
+	/* Only 802.3 frames may stay in page fragments (AF_XDP, see
+	 * ath12k_wifi7_dp_tx()); the 802.11 paths need the frame in skb->data.
+	 */
+	if (unlikely(skb_is_nonlinear(skb)) &&
+	    !(info_flags & IEEE80211_TX_CTL_HW_80211_ENCAP)) {
+		if (skb_linearize(skb)) {
+			ieee80211_free_txskb(hw, skb);
+			return;
+		}
+		hdr = (struct ieee80211_hdr *)skb->data;
 	}
 
 	link_id = u32_get_bits(info->control.flags, IEEE80211_TX_CTRL_MLO_LINK);
@@ -829,11 +842,13 @@ static void ath12k_wifi7_mac_op_tx(struct ieee80211_hw *hw,
 	 * set this in the common mac op tx function.
 	 */
 	skb_cb->ar = ar;
-	is_prb_rsp = ieee80211_is_probe_resp(hdr->frame_control);
+	is_prb_rsp = !(info_flags & IEEE80211_TX_CTL_HW_80211_ENCAP) &&
+		     ieee80211_is_probe_resp(hdr->frame_control);
 
 	if (info_flags & IEEE80211_TX_CTL_HW_80211_ENCAP) {
-		eth = (struct ethhdr *)skb->data;
-		is_mcast = is_multicast_ether_addr(eth->h_dest);
+		/* the frame may have no linear part (AF_XDP) */
+		da = skb_header_pointer(skb, 0, ETH_ALEN, _da);
+		is_mcast = da && is_multicast_ether_addr(da);
 
 		skb_cb->flags |= ATH12K_SKB_HW_80211_ENCAP;
 	} else if (ieee80211_is_mgmt(hdr->frame_control)) {

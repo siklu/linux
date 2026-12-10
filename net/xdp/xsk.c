@@ -901,6 +901,45 @@ free_err:
 	return ERR_PTR(err);
 }
 
+static u64 xsk_zc_tx_desc_pg(struct xdp_sock *xs, u32 cons)
+{
+	struct xdp_rxtx_ring *ring = (struct xdp_rxtx_ring *)xs->tx->ring;
+	u64 addr = ring->desc[cons & xs->tx->ring_mask].addr;
+
+	if (xs->pool->unaligned)
+		addr = xp_unaligned_add_offset_to_addr(addr);
+
+	return addr >> PAGE_SHIFT;
+}
+
+/* Zero-copy generic transmit (IFF_TX_SKB_NO_LINEAR) looks up the umem page of
+ * every frame and takes a reference on it. With a large umem the page pointer
+ * and the struct page both miss the cache, and each frame then runs through
+ * the whole driver transmit path before the next one. Start those loads for
+ * the next frames now: the page pointer of the frame after next, and the
+ * struct page of the next frame, whose page pointer was prefetched one frame
+ * ago. Descriptors are not validated yet, so bound the page index.
+ */
+static void xsk_zc_tx_prefetch(struct xdp_sock *xs)
+{
+	struct xdp_umem *umem = xs->pool->umem;
+	struct xsk_queue *q = xs->tx;
+	u32 avail = q->cached_prod - q->cached_cons;
+	u64 pg;
+
+	if (avail > 1) {
+		pg = xsk_zc_tx_desc_pg(xs, q->cached_cons + 1);
+		if (pg < umem->npgs)
+			prefetch(&umem->pgs[pg]);
+	}
+
+	if (avail) {
+		pg = xsk_zc_tx_desc_pg(xs, q->cached_cons);
+		if (pg < umem->npgs)
+			prefetch(umem->pgs[pg]);
+	}
+}
+
 static int __xsk_generic_xmit(struct sock *sk)
 {
 	struct xdp_sock *xs = xdp_sk(sk);
@@ -949,6 +988,9 @@ static int __xsk_generic_xmit(struct sock *sk)
 		}
 
 		xskq_cons_release(xs->tx);
+
+		if (xs->dev->priv_flags & IFF_TX_SKB_NO_LINEAR)
+			xsk_zc_tx_prefetch(xs);
 
 		if (xp_mb_desc(&desc)) {
 			xs->skb = skb;

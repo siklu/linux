@@ -493,6 +493,43 @@ void *ath12k_hal_srng_src_get_next_reaped(struct ath12k_base *ab,
 	return desc;
 }
 
+/* Invalidate the entries of a cached destination ring between the tail and
+ * the head pointer just read, so that they are read from memory and not
+ * from lines cached before the hardware wrote them. The CPU never writes
+ * these rings, so the lines are clean.
+ */
+static void ath12k_hal_srng_dst_inval(struct ath12k_base *ab,
+				      struct hal_srng *srng)
+{
+	u32 tp = srng->u.dst_ring.tp * sizeof(u32);
+	u32 hp = srng->u.dst_ring.cached_hp * sizeof(u32);
+	u32 size = srng->ring_size * sizeof(u32);
+
+	/* A head pointer out of range must not make the invalidate reach
+	 * past the ring: take the whole ring.
+	 */
+	if (unlikely(srng->u.dst_ring.cached_hp >= srng->ring_size)) {
+		dma_sync_single_range_for_cpu(ab->dev, srng->ring_base_paddr,
+					      0, size, DMA_FROM_DEVICE);
+		return;
+	}
+
+	if (hp == tp)
+		return;
+
+	if (hp > tp) {
+		dma_sync_single_range_for_cpu(ab->dev, srng->ring_base_paddr,
+					      tp, hp - tp, DMA_FROM_DEVICE);
+		return;
+	}
+
+	dma_sync_single_range_for_cpu(ab->dev, srng->ring_base_paddr, tp,
+				      size - tp, DMA_FROM_DEVICE);
+	if (hp)
+		dma_sync_single_range_for_cpu(ab->dev, srng->ring_base_paddr,
+					      0, hp, DMA_FROM_DEVICE);
+}
+
 void ath12k_hal_srng_access_begin(struct ath12k_base *ab, struct hal_srng *srng)
 {
 	u32 hp;
@@ -521,6 +558,12 @@ void ath12k_hal_srng_access_begin(struct ath12k_base *ab, struct hal_srng *srng)
 			 */
 			dma_rmb();
 		}
+
+		/* One invalidate per head pointer read, then the entries
+		 * are read as ordinary cached memory.
+		 */
+		if (srng->flags & HAL_SRNG_FLAGS_CACHED)
+			ath12k_hal_srng_dst_inval(ab, srng);
 	}
 }
 EXPORT_SYMBOL(ath12k_hal_srng_access_begin);

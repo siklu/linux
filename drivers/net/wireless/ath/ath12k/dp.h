@@ -37,6 +37,12 @@ struct dp_srng {
 	dma_addr_t paddr;
 	int size;
 	u32 ring_id;
+	/* Cacheable memory: only for rings the hardware writes and the CPU
+	 * only reads. ath12k_hal_srng_access_begin() invalidates the entries
+	 * between the tail and the head pointer it has read, before they
+	 * are read (HAL_SRNG_FLAGS_CACHED).
+	 */
+	bool cached;
 };
 
 struct dp_rxdma_mon_ring {

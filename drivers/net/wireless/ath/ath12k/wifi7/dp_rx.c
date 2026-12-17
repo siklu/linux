@@ -689,6 +689,139 @@ ath12k_wifi7_dp_rx_process_received_packets(struct ath12k_dp *dp,
 	rcu_read_unlock();
 }
 
+union ath12k_wifi7_reo_dest_copy {
+	struct hal_reo_dest_ring desc;
+	u64 word[4];
+};
+
+/* Fetch the whole 32-byte REO entry with as few loads as possible and
+ * parse the copy, instead of loading each field (some of them twice) from
+ * the ring. On arm64 that is two 16-byte load pairs; the ring base and the
+ * entries are 8-byte aligned. This matters most when the ring is uncached,
+ * where every load stalls and the stalls of back-to-back loads add up.
+ */
+static inline void
+ath12k_wifi7_dp_rx_copy_reo_desc(union ath12k_wifi7_reo_dest_copy *copy,
+				 const struct hal_reo_dest_ring *ring_desc)
+{
+	BUILD_BUG_ON(sizeof(*ring_desc) != sizeof(copy->word));
+
+	memcpy(copy, ring_desc, sizeof(*copy));
+}
+
+/* How many REO entries past the current one the Rx loop reads ahead. */
+#define ATH12K_WIFI7_RX_AHEAD	3
+
+/* Return the entry @ahead entries past the one the last
+ * ath12k_hal_srng_dst_get_next_entry() returned, or NULL if the hardware
+ * has not written it yet as far as the cached head pointer tells. The
+ * entry is not consumed.
+ */
+static inline struct hal_reo_dest_ring *
+ath12k_wifi7_dp_rx_peek_reo_desc(struct hal_srng *srng, u32 ahead)
+{
+	u32 tp = srng->u.dst_ring.tp;
+	u32 hp = srng->u.dst_ring.cached_hp;
+	u32 avail = hp >= tp ? hp - tp : srng->ring_size - tp + hp;
+
+	ahead *= srng->entry_size;
+	if (ahead >= avail)
+		return NULL;
+
+	tp += ahead;
+	if (tp >= srng->ring_size)
+		tp -= srng->ring_size;
+
+	return (struct hal_reo_dest_ring *)(srng->ring_base_vaddr + tp);
+}
+
+static inline struct ath12k_rx_desc_info *
+ath12k_wifi7_dp_rx_desc_info(const struct hal_reo_dest_ring *desc)
+{
+	u64 desc_va = (u64)le32_to_cpu(desc->buf_va_hi) << 32 |
+		      le32_to_cpu(desc->buf_va_lo);
+
+	return (struct ath12k_rx_desc_info *)((unsigned long)desc_va);
+}
+
+/* Prefetch the lines of an Rx skb that the Rx path reads or writes: the
+ * control block, len, tail/end and head/data.
+ */
+static inline void ath12k_wifi7_dp_rx_prefetch_skb(struct sk_buff *skb)
+{
+	prefetchw(skb);
+	prefetchw((u8 *)skb + L1_CACHE_BYTES);
+	prefetchw((u8 *)skb + 2 * L1_CACHE_BYTES);
+	prefetchw((u8 *)skb + 3 * L1_CACHE_BYTES);
+}
+
+/* Read-ahead state of one pass over a REO destination ring: the copy of the
+ * current entry and of up to ATH12K_WIFI7_RX_AHEAD entries after it.
+ */
+struct ath12k_wifi7_dp_rx_ahead {
+	union ath12k_wifi7_reo_dest_copy copy[ATH12K_WIFI7_RX_AHEAD + 1];
+	/* slot of the current entry */
+	u32 cur;
+	/* number of entries copied ahead of the current one */
+	u32 num;
+};
+
+/* Work ahead: each memory object of an entry is first used at least one
+ * entry after it was prefetched. The copy of the current entry was usually
+ * taken earlier, its SW descriptor prefetched three entries ago and its skb
+ * one entry ago.
+ *
+ * @ring_desc is the entry ath12k_hal_srng_dst_get_next_entry() has just
+ * returned. Return its copy, to be parsed instead of the ring.
+ */
+static inline struct hal_reo_dest_ring *
+ath12k_wifi7_dp_rx_work_ahead(struct hal_srng *srng,
+			      struct ath12k_wifi7_dp_rx_ahead *ahead,
+			      struct hal_reo_dest_ring *ring_desc)
+{
+	struct ath12k_rx_desc_info *ahead_info;
+	struct hal_reo_dest_ring *desc;
+	u32 slot;
+
+	ahead->cur = ahead->cur == ATH12K_WIFI7_RX_AHEAD ? 0 : ahead->cur + 1;
+	if (ahead->num)
+		ahead->num--;
+	else
+		ath12k_wifi7_dp_rx_copy_reo_desc(&ahead->copy[ahead->cur],
+						 ring_desc);
+	desc = &ahead->copy[ahead->cur].desc;
+
+	while (ahead->num < ATH12K_WIFI7_RX_AHEAD) {
+		ring_desc = ath12k_wifi7_dp_rx_peek_reo_desc(srng, ahead->num);
+		if (!ring_desc)
+			break;
+
+		slot = (ahead->cur + 1 + ahead->num) %
+		       (ATH12K_WIFI7_RX_AHEAD + 1);
+		ath12k_wifi7_dp_rx_copy_reo_desc(&ahead->copy[slot], ring_desc);
+		ahead->num++;
+		ahead_info = ath12k_wifi7_dp_rx_desc_info(&ahead->copy[slot].desc);
+		if (ahead_info)
+			prefetchw(ahead_info);
+	}
+
+	/* The ring is cacheable: start the fetch of the line the copy above
+	 * reaches two entries from now.
+	 */
+	ring_desc = ath12k_wifi7_dp_rx_peek_reo_desc(srng, ahead->num + 1);
+	if (ring_desc)
+		prefetch(ring_desc);
+
+	if (ahead->num) {
+		slot = ahead->cur == ATH12K_WIFI7_RX_AHEAD ? 0 : ahead->cur + 1;
+		ahead_info = ath12k_wifi7_dp_rx_desc_info(&ahead->copy[slot].desc);
+		if (ahead_info && ahead_info->skb)
+			ath12k_wifi7_dp_rx_prefetch_skb(ahead_info->skb);
+	}
+
+	return desc;
+}
+
 int ath12k_wifi7_dp_rx_process(struct ath12k_dp *dp, int ring_id,
 			       struct napi_struct *napi, int budget)
 {
@@ -701,6 +834,7 @@ int ath12k_wifi7_dp_rx_process(struct ath12k_dp *dp, int ring_id,
 	int num_buffs_reaped[ATH12K_MAX_DEVICES] = {};
 	struct ath12k_rx_desc_info *desc_info;
 	struct dp_rxdma_ring *rx_ring = &dp->rx_refill_buf_ring;
+	struct ath12k_wifi7_dp_rx_ahead ahead;
 	struct hal_reo_dest_ring *desc;
 	struct ath12k_dp *partner_dp;
 	struct sk_buff_head msdu_list;
@@ -723,12 +857,17 @@ int ath12k_wifi7_dp_rx_process(struct ath12k_dp *dp, int ring_id,
 
 try_again:
 	ath12k_hal_srng_access_begin(ab, srng);
+	ahead.cur = 0;
+	ahead.num = 0;
 
 	while ((desc = ath12k_hal_srng_dst_get_next_entry(ab, srng))) {
 		struct rx_mpdu_desc *mpdu_info;
 		struct rx_msdu_desc *msdu_info;
 		enum hal_reo_dest_ring_push_reason push_reason;
 		u32 cookie;
+
+		/* Parse a copy of the entry, see the helper */
+		desc = ath12k_wifi7_dp_rx_work_ahead(srng, &ahead, desc);
 
 		cookie = le32_get_bits(desc->buf_addr_info.info1,
 				       BUFFER_ADDR_INFO1_SW_COOKIE);
@@ -782,6 +921,14 @@ try_again:
 		dma_unmap_single(partner_dp->dev, rxcb->paddr,
 				 msdu->len + skb_tailroom(msdu),
 				 DMA_FROM_DEVICE);
+
+		/* The Rx TLVs and the frame header are read when the batch
+		 * is processed. Fetch them now, after the unmap has
+		 * invalidated the buffer.
+		 */
+		prefetch(msdu->data);
+		prefetch(msdu->data + L1_CACHE_BYTES);
+		prefetch(msdu->data + 2 * L1_CACHE_BYTES);
 
 		num_buffs_reaped[device_id]++;
 		dp->device_stats.reo_rx[ring_id][dp->device_id]++;

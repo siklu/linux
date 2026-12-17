@@ -109,8 +109,12 @@ void ath12k_dp_srng_cleanup(struct ath12k_base *ab, struct dp_srng *ring)
 	if (!ring->vaddr_unaligned)
 		return;
 
-	dma_free_coherent(ab->dev, ring->size, ring->vaddr_unaligned,
-			  ring->paddr_unaligned);
+	if (ring->cached)
+		dma_free_noncoherent(ab->dev, ring->size, ring->vaddr_unaligned,
+				     ring->paddr_unaligned, DMA_FROM_DEVICE);
+	else
+		dma_free_coherent(ab->dev, ring->size, ring->vaddr_unaligned,
+				  ring->paddr_unaligned);
 
 	ring->vaddr_unaligned = NULL;
 }
@@ -248,9 +252,32 @@ int ath12k_dp_srng_setup(struct ath12k_base *ab, struct dp_srng *ring,
 		num_entries = max_entries;
 
 	ring->size = (num_entries * entry_sz) + HAL_RING_BASE_ALIGN - 1;
-	ring->vaddr_unaligned = dma_alloc_coherent(ab->dev, ring->size,
-						   &ring->paddr_unaligned,
-						   GFP_KERNEL);
+
+	/* Allocate the reo dst and tx completion rings from cacheable memory:
+	 * the hardware writes them and the CPU only reads them, once per
+	 * entry on the hot path.
+	 */
+	switch (type) {
+	case HAL_REO_DST:
+		ring->cached = true;
+		break;
+	case HAL_WBM2SW_RELEASE:
+		ring->cached =
+			ab->hw_params->hw_ops->dp_srng_is_tx_comp_ring(ring_num);
+		break;
+	default:
+		ring->cached = false;
+	}
+
+	if (ring->cached)
+		ring->vaddr_unaligned = dma_alloc_noncoherent(ab->dev, ring->size,
+							      &ring->paddr_unaligned,
+							      DMA_FROM_DEVICE,
+							      GFP_KERNEL);
+	else
+		ring->vaddr_unaligned = dma_alloc_coherent(ab->dev, ring->size,
+							   &ring->paddr_unaligned,
+							   GFP_KERNEL);
 	if (!ring->vaddr_unaligned)
 		return -ENOMEM;
 
@@ -321,12 +348,23 @@ int ath12k_dp_srng_setup(struct ath12k_base *ab, struct dp_srng *ring,
 		return -EINVAL;
 	}
 
+	if (ring->cached)
+		params.flags |= HAL_SRNG_FLAGS_CACHED;
+
 	ret = ath12k_hal_srng_setup(ab, type, ring_num, mac_id, &params);
 	if (ret < 0) {
 		ath12k_warn(ab, "failed to setup srng: %d ring_id %d\n",
 			    ret, ring_num);
 		return ret;
 	}
+
+	/* ath12k_hal_srng_setup() zeroed the ring through the cache. Write
+	 * those lines back now, so that none is evicted over an entry the
+	 * hardware has written.
+	 */
+	if (ring->cached)
+		dma_sync_single_for_device(ab->dev, ring->paddr_unaligned,
+					   ring->size, DMA_FROM_DEVICE);
 
 	ring->ring_id = ret;
 

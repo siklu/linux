@@ -926,6 +926,76 @@ ath12k_wifi7_dp_tx_status_parse(struct ath12k_dp *dp,
 	}
 }
 
+static struct ath12k_tx_desc_info *
+ath12k_wifi7_dp_tx_compl_desc(struct hal_wbm_completion_ring_tx *tx_status)
+{
+	if (!le32_get_bits(tx_status->info0, HAL_WBM_COMPL_TX_INFO0_CC_DONE))
+		return NULL;
+
+	return (void *)(unsigned long)((u64)le32_to_cpu(tx_status->buf_va_hi) << 32 |
+				       le32_to_cpu(tx_status->buf_va_lo));
+}
+
+/* The Tx descriptor of the completion @ahead entries after the one being
+ * completed. @ahead is far below @ring_size, so one subtraction wraps the
+ * index.
+ */
+static struct ath12k_tx_desc_info *
+ath12k_wifi7_dp_tx_compl_desc_ahead(struct dp_tx_ring *tx_ring, u32 ring_size,
+				    u32 ahead)
+{
+	u32 idx = tx_ring->tx_status_tail + ahead;
+
+	if (idx >= ring_size)
+		idx -= ring_size;
+
+	return ath12k_wifi7_dp_tx_compl_desc(&tx_ring->tx_status[idx]);
+}
+
+/* Completing a frame first touches its Tx descriptor, then the skb and its
+ * shared info, all written by the CPU that sent it. Start those loads
+ * entries ahead: the Tx descriptor three entries ahead, the skb two ahead,
+ * its shared info one ahead. Every entry between the tail and the head is
+ * still owned here, so its Tx descriptor is not reused before it is
+ * completed.
+ */
+static void ath12k_wifi7_dp_tx_compl_work_ahead(struct dp_tx_ring *tx_ring,
+						u32 ring_size)
+{
+	/* The head and the tail are below the ring size: no division needed */
+	u32 left = tx_ring->tx_status_head + ring_size -
+		   tx_ring->tx_status_tail - 1;
+	struct ath12k_tx_desc_info *tx_desc;
+	struct sk_buff *skb;
+
+	if (left >= ring_size)
+		left -= ring_size;
+
+	if (left >= 3) {
+		tx_desc = ath12k_wifi7_dp_tx_compl_desc_ahead(tx_ring, ring_size, 3);
+		if (tx_desc)
+			prefetch(tx_desc);
+	}
+
+	if (left >= 2) {
+		tx_desc = ath12k_wifi7_dp_tx_compl_desc_ahead(tx_ring, ring_size, 2);
+		skb = tx_desc ? READ_ONCE(tx_desc->skb) : NULL;
+		if (skb) {
+			prefetchw(skb);
+			prefetchw((u8 *)skb + L1_CACHE_BYTES);
+			prefetch((u8 *)skb + 2 * L1_CACHE_BYTES);
+			prefetchw((u8 *)skb + 3 * L1_CACHE_BYTES);
+		}
+	}
+
+	if (left >= 1) {
+		tx_desc = ath12k_wifi7_dp_tx_compl_desc_ahead(tx_ring, ring_size, 1);
+		skb = tx_desc ? READ_ONCE(tx_desc->skb) : NULL;
+		if (skb)
+			prefetchw(skb_shinfo(skb));
+	}
+}
+
 void ath12k_wifi7_dp_tx_completion_handler(struct ath12k_dp *dp, int ring_id)
 {
 	struct ath12k_base *ab = dp->ab;
@@ -952,6 +1022,11 @@ void ath12k_wifi7_dp_tx_completion_handler(struct ath12k_dp *dp, int ring_id)
 		if (!desc)
 			break;
 
+		/* the next line of two entries; a line beyond the head
+		 * pointer is invalidated before it is read
+		 */
+		prefetch((u8 *)desc + 2 * sizeof(*desc));
+
 		memcpy(&tx_ring->tx_status[tx_ring->tx_status_head],
 		       desc, sizeof(*desc));
 		tx_ring->tx_status_head =
@@ -977,6 +1052,8 @@ void ath12k_wifi7_dp_tx_completion_handler(struct ath12k_dp *dp, int ring_id)
 		tx_ring->tx_status_tail =
 			ATH12K_TX_COMPL_NEXT(ab, tx_ring->tx_status_tail);
 		tx_status = &tx_ring->tx_status[tx_ring->tx_status_tail];
+		ath12k_wifi7_dp_tx_compl_work_ahead(tx_ring,
+						    DP_TX_COMP_RING_SIZE(ab));
 		ath12k_wifi7_dp_tx_status_parse(dp, tx_status, &ts);
 
 		if (le32_get_bits(tx_status->info0, HAL_WBM_COMPL_TX_INFO0_CC_DONE)) {

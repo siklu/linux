@@ -849,6 +849,7 @@ struct hal_wbm_link_desc {
 #define HAL_SRNG_FLAGS_LOW_THRESH_INTR_EN	0x00010000
 #define HAL_SRNG_FLAGS_MSI_INTR			0x00020000
 #define HAL_SRNG_FLAGS_HIGH_THRESH_INTR_EN	0x00080000
+#define HAL_SRNG_FLAGS_CACHED			0x20000000
 #define HAL_SRNG_FLAGS_LMAC_RING		0x80000000
 
 /* Common SRNG ring structure for source and destination rings */

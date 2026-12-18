@@ -2532,7 +2532,7 @@ int ieee80211_lookup_ra_sta(struct ieee80211_sub_if_data *sdata,
 	case NL80211_IFTYPE_OCB:
 	case NL80211_IFTYPE_ADHOC:
 		/* the frame may have no linear part (AF_XDP) */
-		da = skb_header_pointer(skb, 0, ETH_ALEN, _da);
+		da = ieee80211_skb_header_pointer(skb, ETH_ALEN, _da);
 		if (!da)
 			return -EINVAL;
 		if (is_multicast_ether_addr(da)) {
@@ -2549,7 +2549,7 @@ int ieee80211_lookup_ra_sta(struct ieee80211_sub_if_data *sdata,
 #endif
 	case NL80211_IFTYPE_STATION:
 		if (sdata->wdev.wiphy->flags & WIPHY_FLAG_SUPPORTS_TDLS) {
-			da = skb_header_pointer(skb, 0, ETH_ALEN, _da);
+			da = ieee80211_skb_header_pointer(skb, ETH_ALEN, _da);
 			if (!da)
 				return -EINVAL;
 			sta = sta_info_get(sdata, da);
@@ -4771,7 +4771,12 @@ static void ieee80211_8023_xmit(struct ieee80211_sub_if_data *sdata,
 	u16 queue;
 	u8 tid;
 
-	queue = ieee80211_select_queue(sdata, sta, skb);
+	/* An offloaded frame is not encrypted in software, so its flow hash
+	 * can wait until fq queues it; a frame that goes straight to the
+	 * driver needs none. The slow path below selects the queue again,
+	 * with the hash.
+	 */
+	queue = __ieee80211_select_queue(sdata, sta, skb);
 	skb_set_queue_mapping(skb, queue);
 
 	if (unlikely(test_bit(SCAN_SW_SCANNING, &local->scanning)) &&
@@ -4868,7 +4873,7 @@ netdev_tx_t ieee80211_subif_start_xmit_8023(struct sk_buff *skb,
 	}
 
 	/* the frame may have no linear part (AF_XDP, IFF_TX_SKB_NO_LINEAR) */
-	ehdr = skb_header_pointer(skb, 0, sizeof(_ehdr), &_ehdr);
+	ehdr = ieee80211_skb_header_pointer(skb, sizeof(_ehdr), &_ehdr);
 
 	rcu_read_lock();
 

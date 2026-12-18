@@ -102,6 +102,26 @@ static int ath12k_wifi7_dp_prepare_htt_metadata(struct sk_buff *skb)
 
 #define ATH12K_AST_HASH_MASK	0xF
 
+/* The per-link Tx counters and dp->device_stats are only shown in debugfs.
+ * The Tx path and the Tx completion path count every frame and usually run
+ * on different CPUs, so link_stats_lock and the counters move between the
+ * two for each frame. Without debugfs nothing reads them: do not count.
+ */
+static bool ath12k_wifi7_dp_tx_stats_enabled(void)
+{
+	return IS_ENABLED(CONFIG_ATH12K_DEBUGFS);
+}
+
+static void ath12k_wifi7_dp_tx_link_stats_completed(struct ath12k_link_vif *arvif)
+{
+	if (!ath12k_wifi7_dp_tx_stats_enabled())
+		return;
+
+	spin_lock_bh(&arvif->link_stats_lock);
+	arvif->link_stats.tx_completed++;
+	spin_unlock_bh(&arvif->link_stats_lock);
+}
+
 /* With IFF_TX_SKB_NO_LINEAR, AF_XDP generic transmit hands over 802.3 frames
  * that have no linear part and sit in pages of its umem. The TCL descriptor
  * takes one buffer, so such a frame is sent in place when its fragments are
@@ -475,18 +495,20 @@ skip_htt_meta:
 		goto fail_unmap_dma_ext;
 	}
 
-	spin_lock_bh(&arvif->link_stats_lock);
-	arvif->link_stats.tx_encap_type[ti.encap_type]++;
-	arvif->link_stats.tx_encrypt_type[ti.encrypt_type]++;
-	arvif->link_stats.tx_desc_type[ti.type]++;
+	if (ath12k_wifi7_dp_tx_stats_enabled()) {
+		spin_lock_bh(&arvif->link_stats_lock);
+		arvif->link_stats.tx_encap_type[ti.encap_type]++;
+		arvif->link_stats.tx_encrypt_type[ti.encrypt_type]++;
+		arvif->link_stats.tx_desc_type[ti.type]++;
 
-	if (is_mcast)
-		arvif->link_stats.tx_bcast_mcast++;
-	else
-		arvif->link_stats.tx_enqueued++;
-	spin_unlock_bh(&arvif->link_stats_lock);
+		if (is_mcast)
+			arvif->link_stats.tx_bcast_mcast++;
+		else
+			arvif->link_stats.tx_enqueued++;
+		spin_unlock_bh(&arvif->link_stats_lock);
 
-	dp->device_stats.tx_enqueued[ti.ring_id]++;
+		dp->device_stats.tx_enqueued[ti.ring_id]++;
+	}
 
 	ath12k_wifi7_hal_tx_cmd_desc_setup(ab, hal_tcl_desc, &ti);
 
@@ -573,11 +595,8 @@ ath12k_dp_tx_htt_tx_complete_buf(struct ath12k_dp *dp,
 	if (vif) {
 		ahvif = ath12k_vif_to_ahvif(vif);
 		arvif = rcu_dereference(ahvif->link[skb_cb->link_id]);
-		if (arvif) {
-			spin_lock_bh(&arvif->link_stats_lock);
-			arvif->link_stats.tx_completed++;
-			spin_unlock_bh(&arvif->link_stats_lock);
-		}
+		if (arvif)
+			ath12k_wifi7_dp_tx_link_stats_completed(arvif);
 	}
 
 	memset(&info->status, 0, sizeof(info->status));
@@ -805,6 +824,8 @@ static void ath12k_wifi7_dp_tx_complete_msdu(struct ath12k_pdev_dp *dp_pdev,
 	struct ieee80211_rate_status status_rate = {};
 	struct ath12k_dp_link_peer *peer;
 	struct rate_info rate;
+	struct sk_buff *tmp;
+	LIST_HEAD(free_list);
 
 	if (WARN_ON_ONCE(ts->buf_rel_source != HAL_WBM_REL_SRC_MODULE_TQM)) {
 		/* Must not happen */
@@ -837,11 +858,8 @@ static void ath12k_wifi7_dp_tx_complete_msdu(struct ath12k_pdev_dp *dp_pdev,
 	if (vif) {
 		ahvif = ath12k_vif_to_ahvif(vif);
 		arvif = rcu_dereference(ahvif->link[skb_cb->link_id]);
-		if (arvif) {
-			spin_lock_bh(&arvif->link_stats_lock);
-			arvif->link_stats.tx_completed++;
-			spin_unlock_bh(&arvif->link_stats_lock);
-		}
+		if (arvif)
+			ath12k_wifi7_dp_tx_link_stats_completed(arvif);
 	}
 
 	info = IEEE80211_SKB_CB(msdu);
@@ -926,7 +944,17 @@ static void ath12k_wifi7_dp_tx_complete_msdu(struct ath12k_pdev_dp *dp_pdev,
 
 	status.rates = &status_rate;
 	status.n_rates = 1;
+	status.free_list = &free_list;
 	ieee80211_tx_status_ext(ath12k_pdev_dp_to_hw(dp_pdev), &status);
+
+	/* Completions are only processed from the NAPI poll. The frame was
+	 * allocated on the CPU that sent it, so freeing its sk_buff here goes
+	 * through the slab slow path; the NAPI cache frees them in batches.
+	 */
+	list_for_each_entry_safe(msdu, tmp, &free_list, list) {
+		skb_list_del_init(msdu);
+		napi_consume_skb(msdu, 1);
+	}
 
 exit:
 	rcu_read_unlock();

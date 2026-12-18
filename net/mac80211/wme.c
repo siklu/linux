@@ -144,15 +144,16 @@ u16 ieee80211_select_queue_80211(struct ieee80211_sub_if_data *sdata,
 	return ieee80211_downgrade_queue(sdata, NULL, skb);
 }
 
-u16 ieee80211_select_queue(struct ieee80211_sub_if_data *sdata,
-			   struct sta_info *sta, struct sk_buff *skb)
+/* ieee80211_select_queue() without the flow hash, for frames that are never
+ * encrypted in software: fq computes the hash of such a frame if and when it
+ * is queued.
+ */
+u16 __ieee80211_select_queue(struct ieee80211_sub_if_data *sdata,
+			     struct sta_info *sta, struct sk_buff *skb)
 {
 	const struct ethhdr *eth = (void *)skb->data;
 	struct mac80211_qos_map *qos_map;
 	bool qos;
-
-	/* Ensure hash is set prior to potential SW encryption */
-	skb_get_hash(skb);
 
 	/* all mesh/ocb stations are required to support WME */
 	if ((sdata->vif.type == NL80211_IFTYPE_MESH_POINT &&
@@ -182,6 +183,15 @@ u16 ieee80211_select_queue(struct ieee80211_sub_if_data *sdata,
 
  downgrade:
 	return ieee80211_downgrade_queue(sdata, sta, skb);
+}
+
+u16 ieee80211_select_queue(struct ieee80211_sub_if_data *sdata,
+			   struct sta_info *sta, struct sk_buff *skb)
+{
+	/* Ensure hash is set prior to potential SW encryption */
+	skb_get_hash(skb);
+
+	return __ieee80211_select_queue(sdata, sta, skb);
 }
 
 /**

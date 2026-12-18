@@ -824,6 +824,8 @@ static void ath12k_wifi7_dp_tx_complete_msdu(struct ath12k_pdev_dp *dp_pdev,
 	struct ieee80211_rate_status status_rate = {};
 	struct ath12k_dp_link_peer *peer;
 	struct rate_info rate;
+	struct sk_buff *tmp;
+	LIST_HEAD(free_list);
 
 	if (WARN_ON_ONCE(ts->buf_rel_source != HAL_WBM_REL_SRC_MODULE_TQM)) {
 		/* Must not happen */
@@ -942,7 +944,17 @@ static void ath12k_wifi7_dp_tx_complete_msdu(struct ath12k_pdev_dp *dp_pdev,
 
 	status.rates = &status_rate;
 	status.n_rates = 1;
+	status.free_list = &free_list;
 	ieee80211_tx_status_ext(ath12k_pdev_dp_to_hw(dp_pdev), &status);
+
+	/* Completions are only processed from the NAPI poll. The frame was
+	 * allocated on the CPU that sent it, so freeing its sk_buff here goes
+	 * through the slab slow path; the NAPI cache frees them in batches.
+	 */
+	list_for_each_entry_safe(msdu, tmp, &free_list, list) {
+		skb_list_del_init(msdu);
+		napi_consume_skb(msdu, 1);
+	}
 
 exit:
 	rcu_read_unlock();

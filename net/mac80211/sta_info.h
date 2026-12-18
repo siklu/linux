@@ -547,12 +547,16 @@ struct link_sta_info {
 		struct ewma_avg_signal avg_ack_signal;
 	} status_stats;
 
-	/* Updated from TX path only, no locking requirements */
+	/* No locking requirements. The counters are updated from the TX path
+	 * only and start a cache line of their own: the TX status path, which
+	 * may run on another CPU, writes status_stats above and the last rate
+	 * for every frame.
+	 */
 	struct {
-		u64 packets[IEEE80211_NUM_ACS];
-		u64 bytes[IEEE80211_NUM_ACS];
 		struct ieee80211_tx_rate last_rate;
 		struct rate_info last_rate_info;
+		u64 packets[IEEE80211_NUM_ACS] ____cacheline_aligned_in_smp;
+		u64 bytes[IEEE80211_NUM_ACS];
 		u64 msdu[IEEE80211_NUM_TIDS + 1];
 	} tx_stats;
 

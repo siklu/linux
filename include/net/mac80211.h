@@ -2839,6 +2839,13 @@ struct ieee80211_txq {
  * @IEEE80211_HW_SUPPORTS_TX_ENCAP_OFFLOAD: Hardware supports tx encapsulation
  *	offload
  *
+ * @IEEE80211_HW_SUPPORTS_TX_SKB_NO_LINEAR: The driver can transmit 802.3
+ *	frames (%IEEE80211_TX_CTL_HW_80211_ENCAP) that have no linear part and
+ *	sit entirely in page fragments, as AF_XDP builds them on its generic
+ *	(skb) transmit path. mac80211 then sets %IFF_TX_SKB_NO_LINEAR on
+ *	interfaces that use the 802.3 transmit path, so AF_XDP sends the frame
+ *	from its umem without copying it. Needs %NETIF_F_SG in netdev_features.
+ *
  * @IEEE80211_HW_SUPPORTS_RX_DECAP_OFFLOAD: Hardware supports rx decapsulation
  *	offload
  *
@@ -2920,6 +2927,7 @@ enum ieee80211_hw_flags {
 	IEEE80211_HW_SUPPORTS_ONLY_HE_MULTI_BSSID,
 	IEEE80211_HW_AMPDU_KEYBORDER_SUPPORT,
 	IEEE80211_HW_SUPPORTS_TX_ENCAP_OFFLOAD,
+	IEEE80211_HW_SUPPORTS_TX_SKB_NO_LINEAR,
 	IEEE80211_HW_SUPPORTS_RX_DECAP_OFFLOAD,
 	IEEE80211_HW_SUPPORTS_CONC_MON_RX_DECAP,
 	IEEE80211_HW_DETECTS_COLOR_COLLISION,

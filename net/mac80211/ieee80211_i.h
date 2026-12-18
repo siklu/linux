@@ -50,6 +50,12 @@ struct ieee80211_mesh_fast_tx;
  * frame can be up to about 2 kB long. */
 #define TOTAL_MAX_TX_BUFFER 512
 
+/* Default AF_XDP copy threshold of an interface that takes frames with no
+ * linear part (IFF_TX_SKB_NO_LINEAR): a frame of up to this many bytes is
+ * copied from the umem. The tx-copybreak ethtool tunable changes it.
+ */
+#define IEEE80211_XSK_TX_COPYBREAK 128
+
 /* Required encryption head and tailroom */
 #define IEEE80211_ENCRYPT_HEADROOM 8
 #define IEEE80211_ENCRYPT_TAILROOM 18

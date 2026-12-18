@@ -2352,6 +2352,13 @@ netdev_tx_t ieee80211_monitor_start_xmit(struct sk_buff *skb,
 	info->flags = IEEE80211_TX_CTL_REQ_TX_STATUS |
 		      IEEE80211_TX_CTL_INJECTED;
 
+	/* A driver with NETIF_F_SG lets a packet socket hand over a frame
+	 * whose radiotap and 802.11 headers are not in the linear part, and
+	 * both are parsed through skb->data below.
+	 */
+	if (skb_linearize(skb))
+		goto fail;
+
 	/* Sanity-check the length of the radiotap header */
 	if (!ieee80211_validate_radiotap_len(skb))
 		goto fail;
@@ -2508,6 +2515,8 @@ int ieee80211_lookup_ra_sta(struct ieee80211_sub_if_data *sdata,
 			    struct sta_info **sta_out)
 {
 	struct sta_info *sta;
+	u8 _da[ETH_ALEN];
+	const u8 *da;
 
 	switch (sdata->vif.type) {
 	case NL80211_IFTYPE_AP_VLAN:
@@ -2522,11 +2531,15 @@ int ieee80211_lookup_ra_sta(struct ieee80211_sub_if_data *sdata,
 	case NL80211_IFTYPE_AP:
 	case NL80211_IFTYPE_OCB:
 	case NL80211_IFTYPE_ADHOC:
-		if (is_multicast_ether_addr(skb->data)) {
+		/* the frame may have no linear part (AF_XDP) */
+		da = skb_header_pointer(skb, 0, ETH_ALEN, _da);
+		if (!da)
+			return -EINVAL;
+		if (is_multicast_ether_addr(da)) {
 			*sta_out = ERR_PTR(-ENOENT);
 			return 0;
 		}
-		sta = sta_info_get_bss(sdata, skb->data);
+		sta = sta_info_get_bss(sdata, da);
 		break;
 #ifdef CONFIG_MAC80211_MESH
 	case NL80211_IFTYPE_MESH_POINT:
@@ -2536,7 +2549,10 @@ int ieee80211_lookup_ra_sta(struct ieee80211_sub_if_data *sdata,
 #endif
 	case NL80211_IFTYPE_STATION:
 		if (sdata->wdev.wiphy->flags & WIPHY_FLAG_SUPPORTS_TDLS) {
-			sta = sta_info_get(sdata, skb->data);
+			da = skb_header_pointer(skb, 0, ETH_ALEN, _da);
+			if (!da)
+				return -EINVAL;
+			sta = sta_info_get(sdata, da);
 			if (sta && test_sta_flag(sta, WLAN_STA_TDLS_PEER)) {
 				if (test_sta_flag(sta,
 						  WLAN_STA_TDLS_PEER_AUTH)) {
@@ -4562,8 +4578,17 @@ netdev_tx_t ieee80211_subif_start_xmit(struct sk_buff *skb,
 				       struct net_device *dev)
 {
 	struct ieee80211_sub_if_data *sdata = IEEE80211_DEV_TO_SUB_IF(dev);
-	const struct ethhdr *eth = (void *)skb->data;
+	const struct ethhdr *eth;
 
+	/* the 802.3 path may fall back here with a frame that has no linear
+	 * part (AF_XDP); everything below expects the header in skb->data
+	 */
+	if (unlikely(skb_headlen(skb) < ETH_HLEN && skb_linearize(skb))) {
+		kfree_skb(skb);
+		return NETDEV_TX_OK;
+	}
+
+	eth = (void *)skb->data;
 	if (likely(!is_multicast_ether_addr(eth->h_dest)))
 		goto normal;
 
@@ -4763,7 +4788,14 @@ static void ieee80211_8023_xmit(struct ieee80211_sub_if_data *sdata,
 	tid_tx = rcu_dereference(sta->ampdu_mlme.tid_tx[tid]);
 	if (tid_tx) {
 		if (!test_bit(HT_AGG_STATE_OPERATIONAL, &tid_tx->state)) {
-			/* fall back to non-offload slow path */
+			/* fall back to non-offload slow path, which expects
+			 * the header in skb->data
+			 */
+			if (unlikely(skb_headlen(skb) < ETH_HLEN &&
+				     skb_linearize(skb))) {
+				kfree_skb(skb);
+				return;
+			}
 			__ieee80211_subif_start_xmit(skb, dev, 0,
 						     IEEE80211_TX_CTRL_MLO_LINK_UNSPEC,
 						     NULL);
@@ -4825,7 +4857,8 @@ netdev_tx_t ieee80211_subif_start_xmit_8023(struct sk_buff *skb,
 					    struct net_device *dev)
 {
 	struct ieee80211_sub_if_data *sdata = IEEE80211_DEV_TO_SUB_IF(dev);
-	struct ethhdr *ehdr = (struct ethhdr *)skb->data;
+	const struct ethhdr *ehdr;
+	struct ethhdr _ehdr;
 	struct ieee80211_key *key;
 	struct sta_info *sta;
 
@@ -4833,6 +4866,9 @@ netdev_tx_t ieee80211_subif_start_xmit_8023(struct sk_buff *skb,
 		kfree_skb(skb);
 		return NETDEV_TX_OK;
 	}
+
+	/* the frame may have no linear part (AF_XDP, IFF_TX_SKB_NO_LINEAR) */
+	ehdr = skb_header_pointer(skb, 0, sizeof(_ehdr), &_ehdr);
 
 	rcu_read_lock();
 

@@ -1082,6 +1082,14 @@ static void ieee80211_set_vif_encap_ops(struct ieee80211_sub_if_data *sdata)
 
 	sdata->dev->netdev_ops = enabled ? &ieee80211_dataif_8023_ops :
 					   &ieee80211_dataif_ops;
+
+	/* Let AF_XDP hand over frames straight from its umem */
+	if (enabled &&
+	    ieee80211_hw_check(&local->hw, SUPPORTS_TX_SKB_NO_LINEAR) &&
+	    (local->hw.netdev_features & NETIF_F_SG))
+		sdata->dev->priv_flags |= IFF_TX_SKB_NO_LINEAR;
+	else
+		sdata->dev->priv_flags &= ~IFF_TX_SKB_NO_LINEAR;
 }
 
 static void ieee80211_recalc_sdata_offload(struct ieee80211_sub_if_data *sdata)
@@ -1524,6 +1532,8 @@ static void ieee80211_if_setup(struct net_device *dev)
 	dev->priv_flags |= IFF_NO_QUEUE;
 	dev->netdev_ops = &ieee80211_dataif_ops;
 	dev->needs_free_netdev = true;
+	/* only used with IFF_TX_SKB_NO_LINEAR */
+	dev->xsk_tx_copybreak = IEEE80211_XSK_TX_COPYBREAK;
 }
 
 static void ieee80211_iface_process_skb(struct ieee80211_local *local,
@@ -1835,6 +1845,7 @@ static void ieee80211_setup_sdata(struct ieee80211_sub_if_data *sdata,
 	/* only monitor/p2p-device differ */
 	if (sdata->dev) {
 		sdata->dev->netdev_ops = &ieee80211_dataif_ops;
+		sdata->dev->priv_flags &= ~IFF_TX_SKB_NO_LINEAR;
 		sdata->dev->type = ARPHRD_ETHER;
 	}
 

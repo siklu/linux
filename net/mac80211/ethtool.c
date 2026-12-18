@@ -241,6 +241,42 @@ static void ieee80211_get_regs(struct net_device *dev,
 	regs->len = 0;
 }
 
+/* tx-copybreak is the AF_XDP copy threshold, dev->xsk_tx_copybreak: generic
+ * (skb) transmit copies a frame of up to that many bytes even when the
+ * interface takes frames with no linear part (IFF_TX_SKB_NO_LINEAR). 0 sends
+ * every frame from the umem.
+ */
+static int ieee80211_get_tunable(struct net_device *dev,
+				 const struct ethtool_tunable *tuna,
+				 void *data)
+{
+	switch (tuna->id) {
+	case ETHTOOL_TX_COPYBREAK:
+		*(u32 *)data = READ_ONCE(dev->xsk_tx_copybreak);
+		return 0;
+	default:
+		return -EOPNOTSUPP;
+	}
+}
+
+static int ieee80211_set_tunable(struct net_device *dev,
+				 const struct ethtool_tunable *tuna,
+				 const void *data)
+{
+	u32 val;
+
+	switch (tuna->id) {
+	case ETHTOOL_TX_COPYBREAK:
+		val = *(const u32 *)data;
+		if (val > U16_MAX)
+			return -EINVAL;
+		WRITE_ONCE(dev->xsk_tx_copybreak, val);
+		return 0;
+	default:
+		return -EOPNOTSUPP;
+	}
+}
+
 const struct ethtool_ops ieee80211_ethtool_ops = {
 	.get_drvinfo = cfg80211_get_drvinfo,
 	.get_regs_len = ieee80211_get_regs_len,
@@ -251,4 +287,6 @@ const struct ethtool_ops ieee80211_ethtool_ops = {
 	.get_strings = ieee80211_get_strings,
 	.get_ethtool_stats = ieee80211_get_stats,
 	.get_sset_count = ieee80211_get_sset_count,
+	.get_tunable = ieee80211_get_tunable,
+	.set_tunable = ieee80211_set_tunable,
 };

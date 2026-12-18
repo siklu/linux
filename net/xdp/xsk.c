@@ -964,6 +964,31 @@ static void xsk_zc_tx_prefetch(struct xdp_sock *xs)
 	}
 }
 
+/* The application last touched the next frame before it queued the whole
+ * batch, and every frame sent since then went through the stack and the
+ * driver, so the start of the frame has usually left the cache. It is read
+ * when the frame is copied and by the first header read otherwise: start the
+ * load one frame early. The descriptor is not validated yet, so bound the
+ * address.
+ */
+static void xsk_tx_prefetch_data(struct xdp_sock *xs)
+{
+	struct xdp_rxtx_ring *ring = (struct xdp_rxtx_ring *)xs->tx->ring;
+	struct xsk_buff_pool *pool = xs->pool;
+	struct xsk_queue *q = xs->tx;
+	u64 addr;
+
+	if (q->cached_prod == q->cached_cons)
+		return;
+
+	addr = ring->desc[q->cached_cons & q->ring_mask].addr;
+	if (pool->unaligned)
+		addr = xp_unaligned_add_offset_to_addr(addr);
+
+	if (addr < pool->addrs_cnt)
+		prefetch(pool->addrs + addr);
+}
+
 static int __xsk_generic_xmit(struct sock *sk)
 {
 	struct xdp_sock *xs = xdp_sk(sk);
@@ -1015,6 +1040,7 @@ static int __xsk_generic_xmit(struct sock *sk)
 
 		if (xs->dev->priv_flags & IFF_TX_SKB_NO_LINEAR)
 			xsk_zc_tx_prefetch(xs);
+		xsk_tx_prefetch_data(xs);
 
 		if (xp_mb_desc(&desc)) {
 			xs->skb = skb;

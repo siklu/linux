@@ -848,7 +848,7 @@ static void ath12k_wifi7_mac_op_tx(struct ieee80211_hw *hw,
 
 	if (info_flags & IEEE80211_TX_CTL_HW_80211_ENCAP) {
 		/* the frame may have no linear part (AF_XDP) */
-		da = skb_header_pointer(skb, 0, ETH_ALEN, _da);
+		da = ieee80211_skb_header_pointer(skb, ETH_ALEN, _da);
 		is_mcast = da && is_multicast_ether_addr(da);
 
 		skb_cb->flags |= ATH12K_SKB_HW_80211_ENCAP;

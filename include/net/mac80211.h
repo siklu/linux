@@ -3226,6 +3226,40 @@ ieee80211_get_alt_retry_rate(const struct ieee80211_hw *hw,
 }
 
 /**
+ * ieee80211_skb_header_pointer - get the start of a frame to transmit
+ * @skb: the frame
+ * @len: number of bytes needed from the start of the frame
+ * @buffer: where to copy them if they cannot be read in place
+ *
+ * skb_header_pointer() at offset 0 for a frame that may have no linear part,
+ * as AF_XDP sends it with %IEEE80211_HW_SUPPORTS_TX_SKB_NO_LINEAR: when the
+ * first page fragment holds @len bytes they are read in place and not copied
+ * out with skb_copy_bits().
+ *
+ * Return: pointer to @len bytes, or %NULL if the frame is shorter.
+ */
+static inline const void *
+ieee80211_skb_header_pointer(const struct sk_buff *skb, unsigned int len,
+			     void *buffer)
+{
+	const struct skb_shared_info *shinfo;
+	const void *ptr;
+
+	if (likely(skb_headlen(skb) >= len))
+		return skb->data;
+
+	shinfo = skb_shinfo(skb);
+	if (!skb_headlen(skb) && shinfo->nr_frags &&
+	    skb_frag_size(&shinfo->frags[0]) >= len) {
+		ptr = skb_frag_address_safe(&shinfo->frags[0]);
+		if (ptr)
+			return ptr;
+	}
+
+	return skb_header_pointer(skb, 0, len, buffer);
+}
+
+/**
  * ieee80211_free_txskb - free TX skb
  * @hw: the hardware
  * @skb: the skb

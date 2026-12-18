@@ -4771,7 +4771,12 @@ static void ieee80211_8023_xmit(struct ieee80211_sub_if_data *sdata,
 	u16 queue;
 	u8 tid;
 
-	queue = ieee80211_select_queue(sdata, sta, skb);
+	/* An offloaded frame is not encrypted in software, so its flow hash
+	 * can wait until fq queues it; a frame that goes straight to the
+	 * driver needs none. The slow path below selects the queue again,
+	 * with the hash.
+	 */
+	queue = __ieee80211_select_queue(sdata, sta, skb);
 	skb_set_queue_mapping(skb, queue);
 
 	if (unlikely(test_bit(SCAN_SW_SCANNING, &local->scanning)) &&

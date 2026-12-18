@@ -1865,6 +1865,8 @@ enum netdev_reg_state {
  *	@needed_tailroom: Extra tailroom the hardware may need, but not in all
  *			  cases can this be guaranteed. Some cases also use
  *			  LL_MAX_HEADER instead to allocate the skb
+ *	@xsk_tx_copybreak: With %IFF_TX_SKB_NO_LINEAR, AF_XDP generic transmit
+ *			   still copies frames of up to this many bytes
  *
  *	interface address info:
  *
@@ -2115,6 +2117,7 @@ struct net_device {
 	 */
 	unsigned int		mtu;
 	unsigned short		needed_headroom;
+	u16			xsk_tx_copybreak;
 	struct netdev_tc_txq	tc_to_txq[TC_MAX_QUEUE];
 #ifdef CONFIG_XPS
 	struct xps_dev_maps __rcu *xps_maps[XPS_MAPS_MAX];

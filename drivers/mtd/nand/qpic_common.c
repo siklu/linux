@@ -83,6 +83,8 @@ void qcom_clear_bam_transaction(struct qcom_nand_controller *nandc)
 {
 	struct bam_transaction *bam_txn = nandc->bam_txn;
 
+	nandc->desc_err = 0;
+
 	if (!nandc->props->supports_bam)
 		return;
 
@@ -199,7 +201,7 @@ int qcom_prepare_bam_async_desc(struct qcom_nand_controller *nandc,
 		dev_err(nandc->dev, "failure in prep desc\n");
 		dma_unmap_sg(nandc->dev, sgl, sgl_cnt, desc->dir);
 		kfree(desc);
-		return -EINVAL;
+		return -ENOMEM;
 	}
 
 	desc->dma_desc = dma_desc;
@@ -431,6 +433,18 @@ err:
 }
 EXPORT_SYMBOL(qcom_prep_adm_dma_desc);
 
+/*
+ * Most callers of the four helpers below ignore the return value, so keep the
+ * first error for qcom_submit_descs().
+ */
+static int qcom_keep_desc_err(struct qcom_nand_controller *nandc, int ret)
+{
+	if (ret && !nandc->desc_err)
+		nandc->desc_err = ret;
+
+	return ret;
+}
+
 /**
  * qcom_read_reg_dma() - read a given number of registers to the reg_read_buf pointer
  * @nandc: qpic nand controller
@@ -445,6 +459,7 @@ int qcom_read_reg_dma(struct qcom_nand_controller *nandc, int first,
 		      int num_regs, unsigned int flags)
 {
 	bool flow_control = false;
+	int ret;
 	void *vaddr;
 
 	vaddr = nandc->reg_read_buf + nandc->reg_read_pos;
@@ -453,15 +468,19 @@ int qcom_read_reg_dma(struct qcom_nand_controller *nandc, int first,
 	if (first == NAND_DEV_CMD_VLD || first == NAND_DEV_CMD1)
 		first = dev_cmd_reg_addr(nandc, first);
 
-	if (nandc->props->supports_bam)
-		return qcom_prep_bam_dma_desc_cmd(nandc, true, first, vaddr,
-					     num_regs, flags);
+	if (nandc->props->supports_bam) {
+		ret = qcom_prep_bam_dma_desc_cmd(nandc, true, first, vaddr,
+						 num_regs, flags);
+	} else {
+		if (first == NAND_READ_ID || first == NAND_FLASH_STATUS)
+			flow_control = true;
 
-	if (first == NAND_READ_ID || first == NAND_FLASH_STATUS)
-		flow_control = true;
+		ret = qcom_prep_adm_dma_desc(nandc, true, first, vaddr,
+					     num_regs * sizeof(u32),
+					     flow_control);
+	}
 
-	return qcom_prep_adm_dma_desc(nandc, true, first, vaddr,
-				      num_regs * sizeof(u32), flow_control);
+	return qcom_keep_desc_err(nandc, ret);
 }
 EXPORT_SYMBOL(qcom_read_reg_dma);
 
@@ -481,6 +500,7 @@ int qcom_write_reg_dma(struct qcom_nand_controller *nandc, __le32 *vaddr,
 		       int first, int num_regs, unsigned int flags)
 {
 	bool flow_control = false;
+	int ret;
 
 	if (first == NAND_EXEC_CMD)
 		flags |= NAND_BAM_NWD;
@@ -491,15 +511,19 @@ int qcom_write_reg_dma(struct qcom_nand_controller *nandc, __le32 *vaddr,
 	if (first == NAND_DEV_CMD_VLD_RESTORE || first == NAND_DEV_CMD_VLD)
 		first = dev_cmd_reg_addr(nandc, NAND_DEV_CMD_VLD);
 
-	if (nandc->props->supports_bam)
-		return qcom_prep_bam_dma_desc_cmd(nandc, false, first, vaddr,
-						  num_regs, flags);
+	if (nandc->props->supports_bam) {
+		ret = qcom_prep_bam_dma_desc_cmd(nandc, false, first, vaddr,
+						 num_regs, flags);
+	} else {
+		if (first == NAND_FLASH_CMD)
+			flow_control = true;
 
-	if (first == NAND_FLASH_CMD)
-		flow_control = true;
+		ret = qcom_prep_adm_dma_desc(nandc, false, first, vaddr,
+					     num_regs * sizeof(u32),
+					     flow_control);
+	}
 
-	return qcom_prep_adm_dma_desc(nandc, false, first, vaddr,
-				      num_regs * sizeof(u32), flow_control);
+	return qcom_keep_desc_err(nandc, ret);
 }
 EXPORT_SYMBOL(qcom_write_reg_dma);
 
@@ -517,10 +541,15 @@ EXPORT_SYMBOL(qcom_write_reg_dma);
 int qcom_read_data_dma(struct qcom_nand_controller *nandc, int reg_off,
 		       const u8 *vaddr, int size, unsigned int flags)
 {
-	if (nandc->props->supports_bam)
-		return qcom_prep_bam_dma_desc_data(nandc, true, vaddr, size, flags);
+	int ret;
 
-	return qcom_prep_adm_dma_desc(nandc, true, reg_off, vaddr, size, false);
+	if (nandc->props->supports_bam)
+		ret = qcom_prep_bam_dma_desc_data(nandc, true, vaddr, size, flags);
+	else
+		ret = qcom_prep_adm_dma_desc(nandc, true, reg_off, vaddr, size,
+					     false);
+
+	return qcom_keep_desc_err(nandc, ret);
 }
 EXPORT_SYMBOL(qcom_read_data_dma);
 
@@ -538,10 +567,15 @@ EXPORT_SYMBOL(qcom_read_data_dma);
 int qcom_write_data_dma(struct qcom_nand_controller *nandc, int reg_off,
 			const u8 *vaddr, int size, unsigned int flags)
 {
-	if (nandc->props->supports_bam)
-		return qcom_prep_bam_dma_desc_data(nandc, false, vaddr, size, flags);
+	int ret;
 
-	return qcom_prep_adm_dma_desc(nandc, false, reg_off, vaddr, size, false);
+	if (nandc->props->supports_bam)
+		ret = qcom_prep_bam_dma_desc_data(nandc, false, vaddr, size, flags);
+	else
+		ret = qcom_prep_adm_dma_desc(nandc, false, reg_off, vaddr, size,
+					     false);
+
+	return qcom_keep_desc_err(nandc, ret);
 }
 EXPORT_SYMBOL(qcom_write_data_dma);
 
@@ -557,7 +591,13 @@ int qcom_submit_descs(struct qcom_nand_controller *nandc)
 	struct desc_info *desc, *n;
 	dma_cookie_t cookie = 0;
 	struct bam_transaction *bam_txn = nandc->bam_txn;
-	int ret = 0;
+	int ret;
+
+	/* A descriptor is missing: do not start a part of the operation */
+	ret = nandc->desc_err;
+	nandc->desc_err = 0;
+	if (ret)
+		goto err_unmap_free_desc;
 
 	if (nandc->props->supports_bam) {
 		if (bam_txn->rx_sgl_pos > bam_txn->rx_sgl_start) {
@@ -601,17 +641,20 @@ int qcom_submit_descs(struct qcom_nand_controller *nandc)
 						 QPIC_NAND_COMPLETION_TIMEOUT))
 			ret = -ETIMEDOUT;
 	} else {
-		if (dma_sync_wait(nandc->chan, cookie) != DMA_COMPLETE) {
-			dmaengine_terminate_sync(nandc->chan);
+		if (dma_sync_wait(nandc->chan, cookie) != DMA_COMPLETE)
 			ret = -ETIMEDOUT;
-		}
 	}
 
 err_unmap_free_desc:
-	if (ret && nandc->props->supports_bam) {
-		dmaengine_terminate_sync(nandc->tx_chan);
-		dmaengine_terminate_sync(nandc->rx_chan);
-		dmaengine_terminate_sync(nandc->cmd_chan);
+	/* Also frees the descriptors that were prepared but not submitted */
+	if (ret) {
+		if (nandc->props->supports_bam) {
+			dmaengine_terminate_sync(nandc->tx_chan);
+			dmaengine_terminate_sync(nandc->rx_chan);
+			dmaengine_terminate_sync(nandc->cmd_chan);
+		} else {
+			dmaengine_terminate_sync(nandc->chan);
+		}
 	}
 
 	/*

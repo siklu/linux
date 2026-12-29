@@ -1231,7 +1231,12 @@ static int qcom_nandc_block_markbad(struct nand_chip *chip, loff_t ofs)
 		return ret;
 	}
 
-	return nand_prog_page_end_op(chip);
+	/* The core calls this hook with no target selected. */
+	nand_select_target(chip, ofs >> chip->chip_shift);
+	ret = nand_prog_page_end_op(chip);
+	nand_deselect_target(chip);
+
+	return ret;
 }
 
 /*

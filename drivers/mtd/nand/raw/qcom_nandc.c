@@ -1690,7 +1690,6 @@ static int qcom_read_status_exec(struct nand_chip *chip,
 {
 	struct qcom_nand_host *host = to_qcom_nand_host(chip);
 	struct qcom_nand_controller *nandc = get_qcom_nand_controller(chip);
-	struct nand_ecc_ctrl *ecc = &chip->ecc;
 	struct qcom_op q_op = {};
 	const struct nand_op_instr *instr = NULL;
 	unsigned int op_id = 0;
@@ -1704,7 +1703,11 @@ static int qcom_read_status_exec(struct nand_chip *chip,
 	if (ret)
 		return ret;
 
-	num_cw = nandc->exec_opwrite ? ecc->steps : 1;
+	/*
+	 * A program leaves one status word per codeword written. An OOB or
+	 * bad block marker write programs only one, the other words are stale.
+	 */
+	num_cw = nandc->exec_opwrite ? nandc->reg_read_pos : 1;
 	nandc->exec_opwrite = false;
 
 	nandc->buf_count = 0;

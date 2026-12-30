@@ -376,6 +376,9 @@ struct nandc_regs {
  *
  * @reg_read_pos:		marker for data read in reg_read_buf
  *
+ * @desc_err:			first descriptor preparation error since the last
+ *				transaction, fails qcom_submit_descs()
+ *
  * @cmd1/vld:			some fixed controller register values
  *
  * @exec_opwrite:		flag to select correct number of code word
@@ -429,6 +432,7 @@ struct qcom_nand_controller {
 	unsigned int	max_cwperpage;
 
 	int reg_read_pos;
+	int desc_err;
 
 	u32 cmd1, vld;
 	bool exec_opwrite;
